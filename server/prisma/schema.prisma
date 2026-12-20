@@ -7,9 +7,59 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-model User {
-  id        Int      @id @default(autoincrement())
-  name      String
-  email     String   @unique
+enum SessionStatus {
+  WAITING
+  ACTIVE
+  CLOSED
+}
+
+enum SessionType {
+  TROUBLESHOOT
+  NEW_ROUTER_SETUP
+}
+
+model Agent {
+  id           String    @id @default(uuid())
+  name         String
+  email        String    @unique
+  passwordHash String
+  role         String    @default("SUPPORT")
+  sessions     Session[]
+  createdAt    DateTime  @default(now())
+}
+
+model Session {
+  id            String          @id @default(uuid())
+  sessionCode   String          @unique
+  type          SessionType     @default(TROUBLESHOOT)
+  status        SessionStatus   @default(WAITING)
+  customerName  String?
+  customerPhone String?
+  gatewayIp     String?
+  agentId       String?
+  agent         Agent?          @relation(fields: [agentId], references: [id])
+  logs          DiagnosticLog[]
+  setupConfig   RouterSetupConfig?
+  createdAt     DateTime        @default(now())
+  endedAt       DateTime?
+}
+
+model RouterSetupConfig {
+  id            String   @id @default(uuid())
+  sessionId     String   @unique
+  session       Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  routerBrand   String?
+  pppoeUsername String?
+  wifiSsid      String?
+  setupStatus   String   @default("PENDING") // PENDING | IN_PROGRESS | COMPLETED | FAILED
+  updatedAt     DateTime @updatedAt
+}
+
+model DiagnosticLog {
+  id        String   @id @default(uuid())
+  sessionId String
+  session   Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  type      String   // NETWORK_INFO | PING_ROUTER | PING_INTERNET | SPEED_TEST | DEVICES
+  payload   Json
   createdAt DateTime @default(now())
 }

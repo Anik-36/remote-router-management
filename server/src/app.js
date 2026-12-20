@@ -1,34 +1,67 @@
 import express from 'express';
 import cors from 'cors';
-import routes from './routes/index.js';
-import debugMiddleware from './middlewares/debug.middleware.js';
-import errorHandler from './middlewares/error.middleware.js';
 
 const app = express();
 
-if (process.env.NODE_ENV === 'production') {
-    app.set('trust proxy', 1);
-    app.disable('x-powered-by');
+const clientUrl = process.env.CLIENT_URL || 'http://localhost:3000';
+const allowedOrigins = clientUrl
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+
+const isDebug = process.env.DEBUG_MODE === 'true' || process.env.NODE_ENV !== 'production';
+
+// ভবিষ্যতে Nginx বা Reverse Proxy বসালে সঠিক client IP পাওয়ার জন্য
+app.set('trust proxy', 1);
+
+app.use(
+    cors({
+        origin(origin, callback) {
+            if (!origin || allowedOrigins.includes(origin)) {
+                return callback(null, true);
+            }
+            return callback(new Error(`CORS blocked for origin: ${origin}`));
+        },
+        credentials: true,
+    })
+);
+
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ extended: true }));
+
+if (isDebug) {
+    app.use((req, res, next) => {
+        const startedAt = Date.now();
+        res.on('finish', () => {
+            console.log(`[HTTP] ${req.method} ${req.originalUrl} -> ${res.statusCode} (${Date.now() - startedAt}ms)`);
+        });
+        next();
+    });
 }
 
-app.use(cors({ origin: process.env.CLIENT_URL || '*' }));
-app.use(express.json({ limit: '1mb' }));
-app.use(debugMiddleware);
-
-app.use('/api', routes);
-
-app.get('/', (req, res) => {
-    res.send('API is running...');
-});
-
-app.use((req, res) => {
-    res.status(404).json({
-        success: false,
-        requestId: req.requestId,
-        message: `Route not found: ${req.method} ${req.originalUrl}`,
+app.get('/api/health', (req, res) => {
+    res.status(200).json({
+        ok: true,
+        service: 'remote-router-management-server',
+        env: process.env.NODE_ENV || 'development',
+        debugMode: isDebug,
+        prismaLogQueries: process.env.PRISMA_LOG_QUERIES === 'true',
+        timestamp: new Date().toISOString(),
     });
 });
 
-app.use(errorHandler);
+app.use((err, req, res, next) => {
+    const statusCode = err.statusCode || 500;
+    const isProduction = process.env.NODE_ENV === 'production';
+
+    if (isDebug) {
+        console.error('[EXPRESS:ERROR]', err);
+    }
+
+    res.status(statusCode).json({
+        ok: false,
+        message: isProduction ? 'Internal server error' : err.message,
+    });
+});
 
 export default app;

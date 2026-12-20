@@ -4,12 +4,14 @@ import app from './app.js';
 import prisma from './config/db.js';
 import { initSocket } from './config/socket.js';
 
-const PORT = Number(process.env.PORT) || 5000;
-const isProduction = process.env.NODE_ENV === 'production';
+const PORT = Number(process.env.PORT) || 4000;
+const nodeEnv = process.env.NODE_ENV || 'development';
+const isProduction = nodeEnv === 'production';
 const isDebug = process.env.DEBUG_MODE === 'true' || !isProduction;
+const isPrismaQueryLog = process.env.PRISMA_LOG_QUERIES === 'true';
 
 const server = http.createServer(app);
-initSocket(server);
+const io = initSocket(server);
 
 const logStartup = (message, meta = null) => {
     if (isProduction) {
@@ -23,8 +25,10 @@ const startServer = async () => {
     try {
         await prisma.$connect();
         logStartup('PostgreSQL connected via Prisma', {
-            nodeEnv: process.env.NODE_ENV || 'development',
+            nodeEnv,
             debugMode: isDebug,
+            prismaLogQueries: isPrismaQueryLog,
+            clientUrl: process.env.CLIENT_URL || 'http://localhost:3000',
         });
 
         server.listen(PORT, () => {
@@ -39,6 +43,10 @@ const startServer = async () => {
 
 const shutdown = async (signal) => {
     logStartup(`Received ${signal}, shutting down gracefully...`);
+
+    if (io) {
+        io.close();
+    }
 
     server.close(async () => {
         try {
@@ -61,7 +69,7 @@ process.on('unhandledRejection', (reason) => {
     console.error('[PROCESS:UNHANDLED_REJECTION]', isProduction ? String(reason) : reason);
 });
 process.on('uncaughtException', (error) => {
-    console.error('[PROCESS:UNCAUGHT_EXCEPTION]', isProduction ? error.message : error);
+    console.error('[PROCESS:UNHANDLED_REJECTION_OR_EXCEPTION]', isProduction ? error.message : error);
     shutdown('uncaughtException');
 });
 
