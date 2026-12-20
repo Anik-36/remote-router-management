@@ -1,0 +1,4 @@
+export const APP_CONFIG = Object.freeze({
+    apiUrl: import.meta.env.VITE_API_URL || 'http://localhost:4000',
+    socketUrl: import.meta.env.VITE_SOCKET_URL || 'http://localhost:4000',
+});

@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import sessionRoutes from './routes/sessionRoutes.js';
 
 const app = express();
 
@@ -11,7 +12,6 @@ const allowedOrigins = clientUrl
 
 const isDebug = process.env.DEBUG_MODE === 'true' || process.env.NODE_ENV !== 'production';
 
-// ভবিষ্যতে Nginx বা Reverse Proxy বসালে সঠিক client IP পাওয়ার জন্য
 app.set('trust proxy', 1);
 
 app.use(
@@ -49,6 +49,8 @@ app.get('/api/health', (req, res) => {
         timestamp: new Date().toISOString(),
     });
 });
+
+app.use('/api/sessions', sessionRoutes);
 
 app.use((err, req, res, next) => {
     const statusCode = err.statusCode || 500;

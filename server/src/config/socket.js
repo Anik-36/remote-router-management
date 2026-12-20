@@ -1,9 +1,12 @@
 import { Server } from 'socket.io';
 import prisma from './db.js';
+import { SOCKET_EVENTS } from './events.js';
+import { writeAuditLog } from '../utils/auditLogger.js';
 
 let ioInstance = null;
 
-const isDebug = process.env.DEBUG_MODE === 'true' || process.env.NODE_ENV !== 'production';
+const isProduction = process.env.NODE_ENV === 'production';
+const isDebug = process.env.DEBUG_MODE === 'true' || !isProduction;
 
 const debugLog = (message, meta = null) => {
     if (isDebug) {
@@ -31,8 +34,7 @@ export const initSocket = (httpServer) => {
     ioInstance.on('connection', (socket) => {
         debugLog('Client connected', { socketId: socket.id });
 
-        // কাস্টমার অ্যাপ সেশন তৈরি করবে (TROUBLESHOOT বা NEW_ROUTER_SETUP)
-        socket.on('customer:create_session', async (payload = {}, callback) => {
+        socket.on(SOCKET_EVENTS.CUSTOMER_CREATE_SESSION, async (payload = {}, callback) => {
             try {
                 const sessionCode = generateSessionCode();
                 const type = payload.type === 'NEW_ROUTER_SETUP' ? 'NEW_ROUTER_SETUP' : 'TROUBLESHOOT';
@@ -52,22 +54,38 @@ export const initSocket = (httpServer) => {
                 socket.data.sessionCode = sessionCode;
                 socket.data.role = 'CUSTOMER';
 
-                debugLog('Session created', { sessionCode, type });
+                await writeAuditLog({
+                    sessionId: session.id,
+                    sessionCode,
+                    actor: 'CUSTOMER_APP',
+                    type: 'SESSION_CREATED',
+                    payload: {
+                        type,
+                        gatewayIp: payload.gatewayIp || null,
+                        socketId: socket.id,
+                    },
+                });
+
                 callback?.({ ok: true, sessionCode: session.sessionCode, type: session.type });
             } catch (error) {
-                console.error('[SOCKET:CREATE_SESSION_ERROR]', error.message);
+                console.error('[SOCKET:CREATE_SESSION_ERROR]', isProduction ? error.message : error);
                 callback?.({ ok: false, error: error.message });
             }
         });
 
-        // অফিসের এজেন্ট সেশন কোড দিয়ে যুক্ত হবে
-        socket.on('agent:join_session', async ({ sessionCode, agentId } = {}, callback) => {
+        socket.on(SOCKET_EVENTS.AGENT_JOIN_SESSION, async ({ sessionCode, agentId } = {}, callback) => {
             try {
                 const session = await prisma.session.findUnique({
                     where: { sessionCode },
                 });
 
                 if (!session || session.status === 'CLOSED') {
+                    await writeAuditLog({
+                        sessionCode,
+                        actor: 'AGENT_WEB',
+                        type: 'SESSION_JOIN_REJECTED',
+                        payload: { agentId: agentId || null, reason: 'INVALID_OR_CLOSED' },
+                    });
                     return callback?.({ ok: false, error: 'Invalid or closed session code.' });
                 }
 
@@ -83,92 +101,92 @@ export const initSocket = (httpServer) => {
                 socket.data.sessionCode = sessionCode;
                 socket.data.role = 'AGENT';
 
-                ioInstance.to(sessionCode).emit('session:paired', {
+                await writeAuditLog({
+                    sessionId: updated.id,
+                    sessionCode,
+                    actor: 'AGENT_WEB',
+                    type: 'SESSION_PAIRED',
+                    payload: { agentId: agentId || null, socketId: socket.id },
+                });
+
+                ioInstance.to(sessionCode).emit(SOCKET_EVENTS.SESSION_PAIRED, {
                     sessionCode,
                     type: updated.type,
                     gatewayIp: updated.gatewayIp,
                     status: updated.status,
                 });
 
-                debugLog('Agent joined session', { sessionCode, agentId: agentId || null });
                 callback?.({ ok: true, session: updated });
             } catch (error) {
-                console.error('[SOCKET:JOIN_SESSION_ERROR]', error.message);
+                console.error('[SOCKET:JOIN_SESSION_ERROR]', isProduction ? error.message : error);
                 callback?.({ ok: false, error: error.message });
             }
         });
 
-        // ওয়েব থেকে অ্যাপকে দিয়ে রাউটারে লগইন করানোর রিকোয়েস্ট (credential DB-তে সেভ হবে না)
-        socket.on('router:login_request', ({ sessionCode, gatewayIp, username, password } = {}) => {
-            if (!sessionCode || !gatewayIp || !username) return;
-            debugLog('Router login requested', { sessionCode, gatewayIp, username });
-            socket.to(sessionCode).emit('router:login_request', {
+        socket.on(SOCKET_EVENTS.ROUTER_LOGIN_REQUEST, async ({ sessionCode, gatewayIp, username, password } = {}) => {
+            if (!sessionCode || !gatewayIp || !username) {
+                debugLog('Ignored invalid router:login_request', { sessionCode, gatewayIp, username });
+                return;
+            }
+
+            await writeAuditLog({
+                sessionCode,
+                actor: 'AGENT_WEB',
+                type: 'ROUTER_LOGIN_REQUESTED',
+                payload: { gatewayIp, username, passwordProvided: Boolean(password) },
+            });
+
+            socket.to(sessionCode).emit(SOCKET_EVENTS.ROUTER_LOGIN_REQUEST, {
                 gatewayIp,
                 username,
                 password: password || '',
             });
         });
 
-        // অ্যাপ থেকে রাউটার লগইনের ফলাফল ওয়েব ড্যাশবোর্ডে পাঠানো
-        socket.on('router:login_result', async ({ sessionCode, ok, message, routerModel } = {}) => {
+        socket.on(SOCKET_EVENTS.ROUTER_LOGIN_RESULT, async ({ sessionCode, ok, message, routerModel } = {}) => {
             if (!sessionCode) return;
-            debugLog('Router login result', { sessionCode, ok, routerModel });
 
-            try {
-                const session = await prisma.session.findUnique({
-                    where: { sessionCode },
-                });
+            await writeAuditLog({
+                sessionCode,
+                actor: 'CUSTOMER_APP',
+                type: 'ROUTER_LOGIN_RESULT',
+                payload: { ok: Boolean(ok), message: message || '', routerModel: routerModel || null },
+            });
 
-                if (session) {
-                    await prisma.diagnosticLog.create({
-                        data: {
-                            sessionId: session.id,
-                            type: 'ROUTER_LOGIN',
-                            payload: { ok: Boolean(ok), message: message || '', routerModel: routerModel || null },
-                        },
-                    });
-                }
-            } catch (error) {
-                console.error('[SOCKET:ROUTER_LOGIN_LOG_ERROR]', error.message);
-            }
-
-            socket.to(sessionCode).emit('router:login_result', { ok: Boolean(ok), message, routerModel });
+            socket.to(sessionCode).emit(SOCKET_EVENTS.ROUTER_LOGIN_RESULT, {
+                ok: Boolean(ok),
+                message,
+                routerModel,
+            });
         });
 
-        // ডায়াগনস্টিক কমান্ড (Web -> App)
-        socket.on('command:run', ({ sessionCode, command, params } = {}) => {
+        socket.on(SOCKET_EVENTS.COMMAND_RUN, async ({ sessionCode, command, params } = {}) => {
             if (!sessionCode || !command) return;
-            debugLog('Command dispatched', { sessionCode, command });
-            socket.to(sessionCode).emit('command:run', { command, params });
+
+            await writeAuditLog({
+                sessionCode,
+                actor: 'AGENT_WEB',
+                type: 'COMMAND_DISPATCHED',
+                payload: { command, params: params || {} },
+            });
+
+            socket.to(sessionCode).emit(SOCKET_EVENTS.COMMAND_RUN, { command, params });
         });
 
-        // ডায়াগনস্টিক রেজাল্ট (App -> Web + DB Log)
-        socket.on('command:result', async ({ sessionCode, type, payload } = {}) => {
+        socket.on(SOCKET_EVENTS.COMMAND_RESULT, async ({ sessionCode, type, payload } = {}) => {
             if (!sessionCode || !type) return;
 
-            try {
-                const session = await prisma.session.findUnique({
-                    where: { sessionCode },
-                });
+            await writeAuditLog({
+                sessionCode,
+                actor: 'CUSTOMER_APP',
+                type: `DIAGNOSTIC_${type}`,
+                payload: payload ?? {},
+            });
 
-                if (session) {
-                    await prisma.diagnosticLog.create({
-                        data: {
-                            sessionId: session.id,
-                            type,
-                            payload: payload ?? {},
-                        },
-                    });
-                }
-            } catch (error) {
-                console.error('[SOCKET:LOG_RESULT_ERROR]', error.message);
-            }
-
-            socket.to(sessionCode).emit('command:result', { type, payload });
+            socket.to(sessionCode).emit(SOCKET_EVENTS.COMMAND_RESULT, { type, payload });
         });
 
-        // নতুন রাউটার সেটআপের কনফিগারেশন (Web -> App; পাসওয়ার্ড DB-তে সেভ হবে না)
-        socket.on('router:push_config', async ({ sessionCode, configData } = {}) => {
+        socket.on(SOCKET_EVENTS.ROUTER_PUSH_CONFIG, async ({ sessionCode, configData } = {}) => {
             if (!sessionCode || !configData) return;
 
             try {
@@ -193,32 +211,65 @@ export const initSocket = (httpServer) => {
                             setupStatus: 'IN_PROGRESS',
                         },
                     });
+
+                    await writeAuditLog({
+                        sessionId: session.id,
+                        sessionCode,
+                        actor: 'AGENT_WEB',
+                        type: 'ROUTER_CONFIG_PUSHED',
+                        payload: {
+                            routerBrand: configData.routerBrand || null,
+                            pppoeUsername: configData.pppoeUsername || null,
+                            wifiSsid: configData.wifiSsid || null,
+                        },
+                    });
                 }
             } catch (error) {
-                console.error('[SOCKET:SETUP_CONFIG_ERROR]', error.message);
+                console.error('[SOCKET:SETUP_CONFIG_ERROR]', isProduction ? error.message : error);
             }
 
-            socket.to(sessionCode).emit('router:apply_config', configData);
+            socket.to(sessionCode).emit(SOCKET_EVENTS.ROUTER_APPLY_CONFIG, configData);
         });
 
-        // সেশন বন্ধ করা
-        socket.on('session:end', async ({ sessionCode } = {}) => {
+        socket.on(SOCKET_EVENTS.SESSION_END, async ({ sessionCode } = {}) => {
             if (!sessionCode) return;
 
             try {
-                await prisma.session.update({
+                const session = await prisma.session.update({
                     where: { sessionCode },
                     data: { status: 'CLOSED', endedAt: new Date() },
                 });
+
+                await writeAuditLog({
+                    sessionId: session.id,
+                    sessionCode,
+                    actor: socket.data.role || 'UNKNOWN',
+                    type: 'SESSION_CLOSED',
+                    payload: { socketId: socket.id },
+                });
             } catch (error) {
-                console.error('[SOCKET:END_SESSION_ERROR]', error.message);
+                console.error('[SOCKET:END_SESSION_ERROR]', isProduction ? error.message : error);
             }
 
-            ioInstance.to(sessionCode).emit('session:ended', { sessionCode });
+            ioInstance.to(sessionCode).emit(SOCKET_EVENTS.SESSION_ENDED, { sessionCode });
         });
 
-        socket.on('disconnect', (reason) => {
-            debugLog('Client disconnected', { socketId: socket.id, reason });
+        socket.on('disconnect', async (reason) => {
+            debugLog('Client disconnected', {
+                socketId: socket.id,
+                role: socket.data.role || null,
+                sessionCode: socket.data.sessionCode || null,
+                reason,
+            });
+
+            if (socket.data.sessionCode) {
+                await writeAuditLog({
+                    sessionCode: socket.data.sessionCode,
+                    actor: socket.data.role || 'SOCKET',
+                    type: 'SOCKET_DISCONNECTED',
+                    payload: { socketId: socket.id, reason },
+                });
+            }
         });
     });
 
