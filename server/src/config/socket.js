@@ -123,22 +123,31 @@ export const initSocket = (httpServer) => {
             }
         });
 
-        socket.on(SOCKET_EVENTS.ROUTER_LOGIN_REQUEST, async ({ sessionCode, gatewayIp, username, password } = {}) => {
-            if (!sessionCode || !gatewayIp || !username) {
-                debugLog('Ignored invalid router:login_request', { sessionCode, gatewayIp, username });
+        // TP-Link-এর মতো রাউটারে username না থাকলেও যেন অনুরোধ আটকে না যায়
+        socket.on(SOCKET_EVENTS.ROUTER_LOGIN_REQUEST, async ({ sessionCode, gatewayIp, authMode, username, password } = {}) => {
+            if (!sessionCode || !gatewayIp) {
+                debugLog('Ignored invalid router:login_request', { sessionCode, gatewayIp });
                 return;
             }
+
+            const normalizedUsername = authMode === 'PASSWORD_ONLY' ? '' : (username || '').trim();
 
             await writeAuditLog({
                 sessionCode,
                 actor: 'AGENT_WEB',
                 type: 'ROUTER_LOGIN_REQUESTED',
-                payload: { gatewayIp, username, passwordProvided: Boolean(password) },
+                payload: {
+                    gatewayIp,
+                    authMode: authMode || (normalizedUsername ? 'USERNAME_PASSWORD' : 'PASSWORD_ONLY'),
+                    username: normalizedUsername || null,
+                    passwordProvided: Boolean(password),
+                },
             });
 
             socket.to(sessionCode).emit(SOCKET_EVENTS.ROUTER_LOGIN_REQUEST, {
                 gatewayIp,
-                username,
+                authMode: authMode || (normalizedUsername ? 'USERNAME_PASSWORD' : 'PASSWORD_ONLY'),
+                username: normalizedUsername,
                 password: password || '',
             });
         });

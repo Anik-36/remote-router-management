@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
-import { SafeAreaView, StyleSheet } from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import { AppState, SafeAreaView, StyleSheet } from 'react-native';
 import { useAppTheme } from '../theme/ThemeContext';
+import { APP_ENV } from '../config/env';
 import { supportSocketClient } from '../api/socketClient';
 import { dualNetworkBridge } from '../network/dualNetworkBridge';
 import { HomeScreen } from '../screen/HomeScreen';
@@ -11,81 +12,153 @@ export function AppNavigator() {
     const { colors } = useAppTheme();
     const [route, setRoute] = useState('Home');
     const [connected, setConnected] = useState(false);
+    const [lastError, setLastError] = useState('');
+    const [netStatus, setNetStatus] = useState(null);
     const [sessionCode, setSessionCode] = useState('');
     const [sessionType, setSessionType] = useState('');
     const [paired, setPaired] = useState(false);
     const [gatewayIp, setGatewayIp] = useState('192.168.0.1');
+    const gatewayIpRef = useRef('192.168.0.1');
     const [routerUrl, setRouterUrl] = useState('');
+    const [pendingLogin, setPendingLogin] = useState(null);
+    const [panelAction, setPanelAction] = useState(null);
+    const [resetSignal, setResetSignal] = useState(0);
     const [lastConfig, setLastConfig] = useState(null);
     const [logs, setLogs] = useState([]);
 
+    const updateGatewayIp = (ip) => {
+        const clean = (ip || '192.168.0.1').trim();
+        gatewayIpRef.current = clean;
+        setGatewayIp(clean);
+    };
+
     const addLog = (title, detail = {}) => {
         setLogs((prev) => [
-            { id: `${Date.now()}-${Math.random().toString(16).slice(2)}`, time: new Date().toLocaleTimeString(), title, detail },
+            {
+                id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+                time: new Date().toLocaleTimeString(),
+                title,
+                detail,
+            },
             ...prev,
         ]);
     };
 
+    const refreshNetwork = async () => {
+        await dualNetworkBridge.requestCellularNetwork();
+        const st = await dualNetworkBridge.getNetworkStatus();
+        setNetStatus(st);
+        if (st.gatewayIp) updateGatewayIp(st.gatewayIp);
+        addLog('NETWORK_STATUS', st);
+        return st;
+    };
+
     useEffect(() => {
-        dualNetworkBridge.getNetworkStatus().then((st) => {
-            if (st.gatewayIp) setGatewayIp(st.gatewayIp);
-            addLog('NETWORK_STATUS', st);
-        });
+        refreshNetwork();
 
         supportSocketClient.connect({
             onConnect: (isOnline) => {
                 setConnected(isOnline);
+                if (isOnline) setLastError('');
                 addLog(isOnline ? 'SOCKET_CONNECTED' : 'SOCKET_DISCONNECTED');
+            },
+            onError: (msg) => {
+                setLastError(msg);
+                addLog('SOCKET_ERROR', { msg });
             },
             onPaired: (data) => {
                 setPaired(true);
                 addLog('SESSION_PAIRED', data);
             },
             onRouterLogin: async (req) => {
-                const gw = req.gatewayIp || gatewayIp || '192.168.0.1';
-                setGatewayIp(gw);
+                const gw = (req.gatewayIp || gatewayIpRef.current || '192.168.0.1').trim();
+                updateGatewayIp(gw);
                 setRouterUrl(`http://${gw}/`);
-                const probe = await dualNetworkBridge.probeRouterAdmin(gw);
-                supportSocketClient.sendRouterLoginResult({
-                    ok: Boolean(probe.ok),
-                    message: probe.ok ? 'Gateway reachable' : probe.error || 'Unreachable',
-                    routerModel: gw,
+                setPendingLogin({
+                    attemptId: Date.now(),
+                    authMode: req.authMode || (req.username ? 'USERNAME_PASSWORD' : 'PASSWORD_ONLY'),
+                    username: req.username || '',
+                    password: req.password || '',
                 });
-                addLog('ROUTER_LOGIN_REQUEST', { gatewayIp: gw, probe });
+                setRoute('RouterBridge');
+
+                addLog('ROUTER_LOGIN_REQUEST', {
+                    gatewayIp: gw,
+                    authMode: req.authMode || (req.username ? 'USERNAME_PASSWORD' : 'PASSWORD_ONLY'),
+                });
             },
             onApplyConfig: (cfg) => {
                 setLastConfig(cfg);
                 supportSocketClient.sendCommandResult('ROUTER_CONFIG_RECEIVED', {
                     ok: true,
-                    routerBrand: cfg.routerBrand || '',
+                    pppoeUsername: cfg.pppoeUsername || '',
                     wifiSsid: cfg.wifiSsid || '',
                 });
-                addLog('ROUTER_APPLY_CONFIG', { routerBrand: cfg.routerBrand, wifiSsid: cfg.wifiSsid });
+                addLog('ROUTER_APPLY_CONFIG', {
+                    pppoeUsername: cfg.pppoeUsername || '',
+                    wifiSsid: cfg.wifiSsid || '',
+                });
             },
             onCommandRun: async ({ command }) => {
-                const gw = gatewayIp || '192.168.0.1';
-                let result = { ok: true, gatewayIp: gw };
+                if (
+                    command === 'router_refresh_snapshot' ||
+                    command === 'router_nav_clients' ||
+                    command === 'router_nav_wireless' ||
+                    command === 'router_nav_wan' ||
+                    command === 'router_logout'
+                ) {
+                    setRoute('RouterBridge');
+                    setPanelAction({ id: `${Date.now()}-${Math.random()}`, action: command });
+                    addLog(`PANEL_ACTION_${command.toUpperCase()}`);
+                    return;
+                }
+
+                const gw = gatewayIpRef.current || '192.168.0.1';
+                let result = { ok: false, error: `Unknown command: ${command}` };
+
                 if (command === 'run_ping_gateway') {
                     result = await dualNetworkBridge.pingHostViaWifi(gw);
                 } else if (command === 'run_ping_internet') {
                     result = await dualNetworkBridge.pingHostViaWifi('8.8.8.8');
                 } else if (command === 'get_network_info') {
-                    result = await dualNetworkBridge.getNetworkStatus();
+                    result = await refreshNetwork();
+                } else if (command === 'run_speed_test') {
+                    result = await dualNetworkBridge.runSpeedTest(APP_ENV.speedtestUrl || APP_ENV.apiUrl);
+                } else if (command === 'scan_devices') {
+                    result = await dualNetworkBridge.scanDevices(gw);
                 }
+
                 supportSocketClient.sendCommandResult(command.toUpperCase(), result);
                 addLog(`COMMAND_${command.toUpperCase()}`, result);
             },
             onSessionEnded: () => {
+                setResetSignal((n) => n + 1);
                 setSessionCode('');
                 setSessionType('');
                 setPaired(false);
                 setRouterUrl('');
+                setPendingLogin(null);
+                setPanelAction(null);
                 setLastConfig(null);
-                addLog('SESSION_ENDED');
+                setLogs([]);
+                setRoute('Home');
             },
         });
 
-        return () => supportSocketClient.disconnect();
+        const appStateSub = AppState.addEventListener('change', (state) => {
+            if (state === 'active') {
+                refreshNetwork();
+                if (!supportSocketClient.connected) {
+                    supportSocketClient.reconnectNow();
+                }
+            }
+        });
+
+        return () => {
+            appStateSub.remove();
+            dualNetworkBridge.releaseCellularNetwork();
+            supportSocketClient.disconnect();
+        };
     }, []);
 
     const handleStartSession = async ({ type, customerName, customerPhone, gatewayIp: gw }) => {
@@ -99,17 +172,44 @@ export function AppNavigator() {
             setSessionCode(res.sessionCode);
             setSessionType(res.type);
             setPaired(false);
+            setLastError('');
             addLog('SESSION_CREATED', res);
         } else {
+            setLastError(res?.error || 'Session create failed');
             addLog('SESSION_CREATE_FAILED', res || {});
         }
+        return res;
     };
 
     const handleEndSession = () => {
         supportSocketClient.endSession();
+        setResetSignal((n) => n + 1);
         setSessionCode('');
         setSessionType('');
         setPaired(false);
+        setRouterUrl('');
+        setPendingLogin(null);
+        setPanelAction(null);
+        setLastConfig(null);
+        setLogs([]);
+        setRoute('Home');
+    };
+
+    const handleAuthEvent = ({ ok, message }) => {
+        supportSocketClient.sendRouterLoginResult({
+            ok: Boolean(ok),
+            message,
+            routerModel: gatewayIpRef.current,
+        });
+        addLog(ok ? 'ROUTER_LOGIN_VERIFIED' : 'ROUTER_LOGIN_FAILED', { message });
+    };
+
+    const handleSnapshot = (snapshot) => {
+        supportSocketClient.sendCommandResult('ROUTER_SNAPSHOT', snapshot);
+        addLog('ROUTER_SNAPSHOT', {
+            title: snapshot.title,
+            clients: snapshot.clients?.length || 0,
+        });
     };
 
     return (
@@ -117,20 +217,36 @@ export function AppNavigator() {
             {route === 'Home' && (
                 <HomeScreen
                     connected={connected}
+                    lastError={lastError}
+                    netStatus={netStatus}
                     sessionCode={sessionCode}
                     sessionType={sessionType}
                     paired={paired}
                     gatewayIp={gatewayIp}
-                    onGatewayIpChange={setGatewayIp}
+                    onGatewayIpChange={updateGatewayIp}
+                    onReconnect={() => supportSocketClient.reconnectNow()}
                     onStartSession={handleStartSession}
                     onEndSession={handleEndSession}
                     onNavigate={setRoute}
                 />
             )}
             {route === 'RouterBridge' && (
-                <RouterBridgeScreen routerUrl={routerUrl} lastConfig={lastConfig} onBack={() => setRoute('Home')} />
+                <RouterBridgeScreen
+                    routerUrl={routerUrl}
+                    lastConfig={lastConfig}
+                    pendingLogin={pendingLogin}
+                    panelAction={panelAction}
+                    resetSignal={resetSignal}
+                    onConsumePendingLogin={() => setPendingLogin(null)}
+                    onConsumePanelAction={() => setPanelAction(null)}
+                    onAuthEvent={handleAuthEvent}
+                    onSnapshot={handleSnapshot}
+                    onBack={() => setRoute('Home')}
+                />
             )}
-            {route === 'Diagnostics' && <DiagnosticsScreen logs={logs} onBack={() => setRoute('Home')} />}
+            {route === 'Diagnostics' && (
+                <DiagnosticsScreen logs={logs} onBack={() => setRoute('Home')} />
+            )}
         </SafeAreaView>
     );
 }

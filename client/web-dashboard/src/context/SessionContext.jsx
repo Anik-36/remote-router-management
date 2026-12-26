@@ -10,6 +10,8 @@ export function SessionProvider({ children }) {
     const [connected, setConnected] = useState(false);
     const [session, setSession] = useState(null);
     const [statusMessage, setStatusMessage] = useState('Disconnected');
+    const [routerLoginState, setRouterLoginState] = useState(null);
+    const [routerSnapshot, setRouterSnapshot] = useState(null);
     const [results, setResults] = useState({});
     const [auditFeed, setAuditFeed] = useState([]);
 
@@ -25,9 +27,20 @@ export function SessionProvider({ children }) {
         ]);
     };
 
+    const resetSessionView = (message = 'Session closed') => {
+        setSession(null);
+        setRouterLoginState(null);
+        setRouterSnapshot(null);
+        setResults({});
+        setAuditFeed([]);
+        setStatusMessage(message);
+    };
+
     useEffect(() => {
         const socket = io(APP_CONFIG.socketUrl, {
             withCredentials: true,
+            transports: ['polling', 'websocket'],
+            timeout: 8000,
         });
         socketRef.current = socket;
 
@@ -37,10 +50,16 @@ export function SessionProvider({ children }) {
             pushLog('SOCKET_CONNECTED', { socketId: socket.id });
         });
 
+        socket.on('connect_error', (err) => {
+            setConnected(false);
+            setStatusMessage(`Connection error: ${err.message}`);
+            pushLog('SOCKET_CONNECT_ERROR', { message: err.message });
+        });
+
         socket.on('disconnect', (reason) => {
             setConnected(false);
-            setStatusMessage('Disconnected from server');
-            pushLog('SOCKET_DISCONNECTED', { reason });
+            resetSessionView('Disconnected from server');
+            console.warn('[SOCKET:DISCONNECTED]', reason);
         });
 
         socket.on(SOCKET_EVENTS.SESSION_PAIRED, (data) => {
@@ -50,19 +69,29 @@ export function SessionProvider({ children }) {
         });
 
         socket.on(SOCKET_EVENTS.ROUTER_LOGIN_RESULT, (data) => {
+            setRouterLoginState({
+                ...data,
+                checkedAt: new Date().toLocaleTimeString(),
+            });
             pushLog('ROUTER_LOGIN_RESULT', data);
         });
 
         socket.on(SOCKET_EVENTS.COMMAND_RESULT, ({ type, payload }) => {
-            setResults((prev) => ({ ...prev, [type]: payload }));
+            if (type === 'ROUTER_SNAPSHOT') {
+                setRouterSnapshot({
+                    ...payload,
+                    receivedAt: new Date().toLocaleTimeString(),
+                });
+            }
+            setResults((prev) => ({
+                ...prev,
+                [type]: { ...payload, receivedAt: new Date().toLocaleTimeString() },
+            }));
             pushLog(`COMMAND_RESULT:${type}`, payload);
         });
 
-        socket.on(SOCKET_EVENTS.SESSION_ENDED, ({ sessionCode }) => {
-            pushLog('SESSION_ENDED', { sessionCode });
-            setSession(null);
-            setResults({});
-            setStatusMessage('Session closed');
+        socket.on(SOCKET_EVENTS.SESSION_ENDED, () => {
+            resetSessionView('Session closed');
         });
 
         return () => {
@@ -72,11 +101,18 @@ export function SessionProvider({ children }) {
 
     const joinSession = (sessionCode) => {
         return new Promise((resolve) => {
-            socketRef.current?.emit(
+            if (!socketRef.current?.connected) {
+                return resolve({ ok: false, error: 'Socket not connected to server' });
+            }
+            socketRef.current.emit(
                 SOCKET_EVENTS.AGENT_JOIN_SESSION,
-                { sessionCode: sessionCode.trim() },
+                { sessionCode: sessionCode.trim(), agentId: null },
                 (response) => {
                     if (response?.ok) {
+                        setAuditFeed([]);
+                        setResults({});
+                        setRouterLoginState(null);
+                        setRouterSnapshot(null);
                         setSession(response.session);
                         setStatusMessage(`Active session: ${response.session.sessionCode}`);
                         pushLog('AGENT_JOINED', { sessionCode: response.session.sessionCode });
@@ -99,15 +135,28 @@ export function SessionProvider({ children }) {
         pushLog(`COMMAND_SENT:${command}`, params);
     };
 
-    const requestRouterLogin = ({ gatewayIp, username, password }) => {
+    const requestRouterLogin = ({ gatewayIp, requireUsername, username, password }) => {
         if (!session?.sessionCode) return;
+        const cleanUsername = requireUsername ? (username || '').trim() : '';
+        setRouterLoginState({
+            ok: null,
+            pending: true,
+            gatewayIp,
+            message: 'Submitting and verifying router login state...',
+            checkedAt: new Date().toLocaleTimeString(),
+        });
         socketRef.current?.emit(SOCKET_EVENTS.ROUTER_LOGIN_REQUEST, {
             sessionCode: session.sessionCode,
             gatewayIp,
-            username,
+            authMode: requireUsername ? 'USERNAME_PASSWORD' : 'PASSWORD_ONLY',
+            username: cleanUsername,
             password,
         });
-        pushLog('ROUTER_LOGIN_REQUESTED', { gatewayIp, username });
+        pushLog('ROUTER_LOGIN_REQUESTED', {
+            gatewayIp,
+            requireUsername: Boolean(requireUsername),
+            usernameProvided: Boolean(cleanUsername),
+        });
     };
 
     const pushRouterConfig = (configData) => {
@@ -117,9 +166,8 @@ export function SessionProvider({ children }) {
             configData,
         });
         pushLog('ROUTER_CONFIG_PUSHED', {
-            routerBrand: configData.routerBrand,
-            pppoeUsername: configData.pppoeUsername,
-            wifiSsid: configData.wifiSsid,
+            pppoeUsername: configData.pppoeUsername || null,
+            wifiSsid: configData.wifiSsid || null,
         });
     };
 
@@ -128,6 +176,7 @@ export function SessionProvider({ children }) {
         socketRef.current?.emit(SOCKET_EVENTS.SESSION_END, {
             sessionCode: session.sessionCode,
         });
+        resetSessionView('Session closed');
     };
 
     return (
@@ -136,6 +185,8 @@ export function SessionProvider({ children }) {
                 connected,
                 session,
                 statusMessage,
+                routerLoginState,
+                routerSnapshot,
                 results,
                 auditFeed,
                 joinSession,

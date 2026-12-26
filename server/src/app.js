@@ -1,6 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import sessionRoutes from './routes/sessionRoutes.js';
+import speedtestRoutes from './routes/speedtestRoutes.js';
 
 const app = express();
 
@@ -51,6 +52,7 @@ app.get('/api/health', (req, res) => {
 });
 
 app.use('/api/sessions', sessionRoutes);
+app.use('/api/speedtest', speedtestRoutes);
 
 app.use((err, req, res, next) => {
     const statusCode = err.statusCode || 500;

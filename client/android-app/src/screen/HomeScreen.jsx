@@ -1,15 +1,19 @@
 import React, { useState } from 'react';
-import { Alert, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Alert, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import { useAppTheme } from '../theme/ThemeContext';
 import { SESSION_TYPES } from '../config/events';
+import { APP_ENV } from '../config/env';
 
 export function HomeScreen({
     connected,
+    lastError,
+    netStatus,
     sessionCode,
     sessionType,
     paired,
     gatewayIp,
     onGatewayIpChange,
+    onReconnect,
     onStartSession,
     onEndSession,
     onNavigate,
@@ -17,8 +21,13 @@ export function HomeScreen({
     const { colors, spacing, radii, toggleMode, mode } = useAppTheme();
     const [customerName, setCustomerName] = useState('');
     const [customerPhone, setCustomerPhone] = useState('');
+    const [submitting, setSubmitting] = useState(false);
 
     const requestConsentAndCreate = (type) => {
+        if (!connected) {
+            Alert.alert('সার্ভার অফলাইন', `আগে সার্ভার কানেক্ট হোক: ${APP_ENV.socketUrl}`);
+            return;
+        }
         Alert.alert(
             'ISP সাপোর্ট অনুমতি',
             'আপনি কি এই সেশনের জন্য ISP সাপোর্ট টিমকে আপনার লোকাল রাউটার চেক ও কনফিগার করার অনুমতি দিচ্ছেন?',
@@ -26,27 +35,60 @@ export function HomeScreen({
                 { text: 'বাতিল', style: 'cancel' },
                 {
                     text: 'অনুমতি দিন',
-                    onPress: () => onStartSession({ type, customerName, customerPhone, gatewayIp }),
+                    onPress: async () => {
+                        setSubmitting(true);
+                        const res = await onStartSession({ type, customerName, customerPhone, gatewayIp });
+                        setSubmitting(false);
+                        if (!res?.ok) {
+                            Alert.alert('সেশন তৈরি হয়নি', res?.error || 'Unknown error');
+                        }
+                    },
                 },
             ]
         );
     };
 
+    const isDark = mode === 'dark';
+
     return (
         <ScrollView contentContainerStyle={[styles.container, { backgroundColor: colors.bgApp, padding: spacing.md }]}>
             <View style={[styles.card, { backgroundColor: colors.bgSurface, borderColor: colors.border, borderRadius: radii.md }]}>
-                <Text style={[styles.title, { color: colors.textPrimary }]}>ISP Router Support</Text>
-                <Text style={{ color: connected ? colors.success : colors.danger }}>
+                <View style={styles.headerRow}>
+                    <Text style={[styles.title, { color: colors.textPrimary }]}>ISP Router Support</Text>
+                    <View style={styles.toggleRow}>
+                        <Text style={{ color: colors.textSecondary, fontSize: 12, fontWeight: '600' }}>
+                            {isDark ? 'Dark' : 'Light'}
+                        </Text>
+                        <Switch
+                            value={isDark}
+                            onValueChange={toggleMode}
+                            trackColor={{ false: '#CBD5E1', true: colors.accent }}
+                            thumbColor="#FFFFFF"
+                        />
+                    </View>
+                </View>
+
+                <Text style={{ color: connected ? colors.success : colors.danger, fontWeight: '600' }}>
                     {connected ? 'Server Online' : 'Server Offline'} | Gateway: {gatewayIp || '-'}
                 </Text>
-                <Pressable
-                    style={[styles.btn, { backgroundColor: colors.bgSubtle, borderColor: colors.border, borderWidth: 1, marginTop: 10 }]}
-                    onPress={toggleMode}
-                >
-                    <Text style={{ color: colors.textPrimary, fontWeight: '600' }}>
-                        Theme: {mode === 'dark' ? 'Dark → Light' : 'Light → Dark'}
+                <Text style={{ color: colors.textSecondary, fontSize: 12 }}>URL: {APP_ENV.socketUrl}</Text>
+                {netStatus ? (
+                    <Text style={{ color: colors.textSecondary, fontSize: 12 }}>
+                        Wi-Fi: {netStatus.wifiReady ? netStatus.wifiLocalIp || 'ON' : 'OFF'} | Data Setting:{' '}
+                        {netStatus.mobileDataEnabled ? 'ON' : 'OFF'} | Cellular Net:{' '}
+                        {netStatus.cellularReady ? 'READY' : 'INACTIVE'}
                     </Text>
-                </Pressable>
+                ) : null}
+                {lastError ? <Text style={{ color: colors.danger, fontSize: 12 }}>Error: {lastError}</Text> : null}
+
+                {!connected ? (
+                    <Pressable
+                        style={[styles.btn, { backgroundColor: colors.bgSubtle, borderColor: colors.border, borderWidth: 1 }]}
+                        onPress={onReconnect}
+                    >
+                        <Text style={{ color: colors.textPrimary, fontWeight: '600' }}>Reconnect Now</Text>
+                    </Pressable>
+                ) : null}
             </View>
 
             <View style={[styles.card, { backgroundColor: colors.bgSurface, borderColor: colors.border, borderRadius: radii.md }]}>
@@ -81,16 +123,18 @@ export function HomeScreen({
                 {!sessionCode ? (
                     <>
                         <Pressable
-                            style={[styles.btn, { backgroundColor: colors.accent }]}
+                            style={[styles.btn, { backgroundColor: colors.accent, opacity: submitting ? 0.6 : 1 }]}
+                            disabled={submitting}
                             onPress={() => requestConsentAndCreate(SESSION_TYPES.TROUBLESHOOT)}
                         >
-                            <Text style={styles.btnText}>Start Troubleshoot Session</Text>
+                            <Text style={styles.btnText}>{submitting ? 'Creating...' : 'Start Troubleshoot Session'}</Text>
                         </Pressable>
                         <Pressable
-                            style={[styles.btn, { backgroundColor: colors.success, marginTop: 8 }]}
+                            style={[styles.btn, { backgroundColor: colors.success, marginTop: 8, opacity: submitting ? 0.6 : 1 }]}
+                            disabled={submitting}
                             onPress={() => requestConsentAndCreate(SESSION_TYPES.NEW_ROUTER_SETUP)}
                         >
-                            <Text style={styles.btnText}>Start New Router Setup</Text>
+                            <Text style={styles.btnText}>{submitting ? 'Creating...' : 'Start New Router Setup'}</Text>
                         </Pressable>
                     </>
                 ) : (
@@ -119,8 +163,10 @@ export function HomeScreen({
 }
 
 const styles = StyleSheet.create({
-    container: { gap: 14 },
+    container: { gap: 14, flexGrow: 1 },
     card: { padding: 16, borderWidth: 1, gap: 10 },
+    headerRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+    toggleRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
     title: { fontSize: 20, fontWeight: '700' },
     sectionTitle: { fontSize: 16, fontWeight: '700' },
     code: { fontSize: 32, fontWeight: '800', letterSpacing: 4 },

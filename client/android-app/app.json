@@ -1,0 +1,20 @@
+{
+    "expo": {
+        "name": "ISP Router Support",
+        "slug": "isp-router-support",
+        "version": "1.0.0",
+        "orientation": "portrait",
+        "platforms": [
+            "android"
+        ],
+        "android": {
+            "package": "com.circle.routersupport",
+            "permissions": [
+                "INTERNET",
+                "ACCESS_NETWORK_STATE",
+                "CHANGE_NETWORK_STATE",
+                "ACCESS_WIFI_STATE"
+            ]
+        }
+    }
+}
