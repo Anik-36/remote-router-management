@@ -26,20 +26,17 @@ export function RouterBridgeScreen({
     const loginPhaseRef = useRef('IDLE'); // IDLE | SUBMITTED | VERIFIED | FAILED
     const submittedAtRef = useRef(0);
     const sawPasswordFieldRef = useRef(false);
-    const lastSnapshotAtRef = useRef(0);
 
     const [webViewKey, setWebViewKey] = useState(1);
     const [pageLoaded, setPageLoaded] = useState(false);
     const [statusText, setStatusText] = useState('Idle');
     const [statusColor, setStatusColor] = useState(colors.textSecondary);
 
-    // নতুন লগইন চেষ্টা এলে আগের রেফ ও স্টেট পরিষ্কার করে স্ক্রিপ্ট ইনজেক্ট করা
     useEffect(() => {
         if (!pendingLogin) return;
         loginPhaseRef.current = 'IDLE';
         sawPasswordFieldRef.current = false;
         submittedAtRef.current = 0;
-        lastSnapshotAtRef.current = 0;
         setStatusText('Preparing login...');
         setStatusColor(colors.accent);
     }, [pendingLogin?.attemptId]);
@@ -55,18 +52,17 @@ export function RouterBridgeScreen({
             });
             loginPhaseRef.current = 'SUBMITTED';
             submittedAtRef.current = Date.now();
-            setStatusText('Submitting credentials automatically...');
+            setStatusText('Waiting for login form to settle...');
             setStatusColor(colors.accent);
             webViewRef.current.injectJavaScript(script);
             onConsumePendingLogin?.();
         }
     }, [pendingLogin, pageLoaded, routerUrl]);
 
-    // Web Dashboard থেকে আসা panel action (Refresh / Clients / Wireless / WAN / Logout)
     useEffect(() => {
         if (!panelAction || !webViewRef.current) return;
         if (panelAction.action === 'router_refresh_snapshot') {
-            lastSnapshotAtRef.current = 0;
+            webViewRef.current.injectJavaScript('window.__ispForceSnapshot = true; true;');
             webViewRef.current.injectJavaScript(buildAuthWatcherScript());
         } else {
             webViewRef.current.injectJavaScript(buildPanelActionScript(panelAction.action));
@@ -128,7 +124,7 @@ export function RouterBridgeScreen({
 
         if (data.type === 'LOGIN_FORM_NOT_FOUND') {
             loginPhaseRef.current = 'FAILED';
-            setStatusText('Login input not found (page may be custom or already loading)');
+            setStatusText('Login input not found');
             setStatusColor(colors.danger);
             onAuthEvent?.({
                 ok: false,
@@ -138,6 +134,7 @@ export function RouterBridgeScreen({
         }
 
         if (data.type === 'LOGIN_SUBMITTED') {
+            submittedAtRef.current = Date.now();
             setStatusText(data.hasSubmitBtn ? 'Login clicked, verifying...' : 'Submitted via Enter, verifying...');
             setStatusColor(colors.accent);
             return;
@@ -146,14 +143,14 @@ export function RouterBridgeScreen({
         if (data.type === 'AUTH_STATE') {
             if (data.hasPasswordInput && !data.hasDashboardNav) {
                 sawPasswordFieldRef.current = true;
+                if (loginPhaseRef.current === 'IDLE') {
+                    setStatusText('Login page ready — send password from Dashboard');
+                    setStatusColor(colors.success);
+                }
             }
 
             if (data.snapshot) {
-                const now = Date.now();
-                if (now - lastSnapshotAtRef.current > 2500) {
-                    lastSnapshotAtRef.current = now;
-                    onSnapshot?.(data.snapshot);
-                }
+                onSnapshot?.(data.snapshot);
             }
 
             if (loginPhaseRef.current === 'SUBMITTED') {
@@ -192,13 +189,13 @@ export function RouterBridgeScreen({
                     return;
                 }
 
-                if (data.hasPasswordInput && elapsed > 9000) {
+                if (data.hasPasswordInput && elapsed > 15000) {
                     loginPhaseRef.current = 'FAILED';
                     setStatusText('Still on login screen (check password or button)');
                     setStatusColor(colors.danger);
                     onAuthEvent?.({
                         ok: false,
-                        message: 'LOGIN_FAILED: still on password screen after submit',
+                        message: 'LOGIN_FAILED: still on password screen after 15s',
                     });
                 }
             }
@@ -266,7 +263,7 @@ export function RouterBridgeScreen({
             ) : (
                 <View style={styles.empty}>
                     <Text style={{ color: colors.textSecondary, textAlign: 'center' }}>
-                        অফিসের Web Dashboard থেকে Open Panel & Send Login পাঠালে এখানে অটো-লগইন হয়ে রাউটারের ডেটা ড্যাশবোর্ডে পাঠানো হবে।
+                        ড্যাশবোর্ডে Open Login Page চাপলে পেজটি এখানে লোড হবে, তারপর পাসওয়ার্ড দিলে অটো-লগইন হয়ে যাবে।
                     </Text>
                 </View>
             )}
@@ -280,4 +277,4 @@ const styles = StyleSheet.create({
     smallBtn: { paddingHorizontal: 10, paddingVertical: 8 },
     banner: { padding: 12, borderBottomWidth: 1 },
     empty: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24 },
-});                                          
+});

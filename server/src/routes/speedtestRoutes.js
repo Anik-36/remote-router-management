@@ -3,12 +3,13 @@ import { Router } from 'express';
 
 const router = Router();
 
-const CHUNK_SIZE = 64 * 1024;
+const CHUNK_SIZE = 256 * 1024;
 const MIN_BYTES = 1 * 1024 * 1024;
-const MAX_BYTES = 50 * 1024 * 1024;
+const MAX_BYTES = 100 * 1024 * 1024;
 const RANDOM_CHUNK = crypto.randomBytes(CHUNK_SIZE);
 
 router.get('/ping', (req, res) => {
+    req.socket?.setNoDelay(true);
     res.set({
         'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
         Pragma: 'no-cache',
@@ -17,7 +18,8 @@ router.get('/ping', (req, res) => {
 });
 
 router.get('/download', (req, res) => {
-    const requested = Number(req.query.bytes) || 25 * 1024 * 1024;
+    req.socket?.setNoDelay(true);
+    const requested = Number(req.query.bytes) || 40 * 1024 * 1024;
     const totalBytes = Math.min(Math.max(requested, MIN_BYTES), MAX_BYTES);
 
     res.set({
@@ -31,7 +33,6 @@ router.get('/download', (req, res) => {
     let sent = 0;
     let aborted = false;
 
-    // Node 18+/24-এ GET রিকোয়েস্টে req.on('close') আগেই ফায়ার হয়; তাই res.on('close') চেক করতে হবে
     res.on('close', () => {
         if (!res.writableEnded) {
             aborted = true;
@@ -58,6 +59,7 @@ router.get('/download', (req, res) => {
 });
 
 router.post('/upload', (req, res) => {
+    req.socket?.setNoDelay(true);
     const startedAt = process.hrtime.bigint();
     let bytesReceived = 0;
 

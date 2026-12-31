@@ -1,3 +1,7 @@
+server-> cd ~/circle_software/remote-router-management
+./run-project.sh server
+
+
 # Remote Router Management — Backend & Architecture README
 
 ISP-এর জন্য রিমোট রাউটার ম্যানেজমেন্ট ব্যাকএন্ড (`server`) এবং অপারেশনাল আর্কিটেকচার ডকুমেন্টেশন। এই সেটআপে **Node.js (ESM)**, **pnpm**, **Express**, **PostgreSQL**, **Prisma** এবং **Socket.io** ব্যবহার করা হয়েছে—কোনো `controller`, `validation` বা `utils` ফাইল ছাড়াই `src/config`, `src/middlewares` এবং `src/routes/index.js` কাঠামোয়।

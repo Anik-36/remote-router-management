@@ -99,7 +99,8 @@ const genericWebAdapter = {
     }
 
     var attempts = 0;
-    var maxAttempts = 22; // ~8s polling for SPA routers
+    var settleTicks = 0;
+    var maxAttempts = 28; // ~11s polling for slow SPA boot
 
     var timer = setInterval(function () {
         attempts++;
@@ -113,6 +114,12 @@ const genericWebAdapter = {
             });
 
             if (passInputs.length > 0 && !hasDashboardIndicators(doc)) {
+                // প্রথমবার SPA ও RSA হ্যান্ডলার চালু হওয়ার জন্য ২টি টিক (~800ms) অপেক্ষা করা
+                if (doc.readyState !== 'complete' || settleTicks < 2) {
+                    settleTicks++;
+                    return;
+                }
+
                 clearInterval(timer);
                 var passInput = passInputs[0];
 
@@ -140,9 +147,11 @@ const genericWebAdapter = {
                         triggerClick(btn);
                     }
 
-                    // 700ms পরও একই পাসওয়ার্ড ইনপুট থাকলে Enter বা form submit ফায়ার করা
+                    // 1200ms পরও কোনো error ছাড়া ইনপুট দেখা গেলে কেবল Enter/submit একবার ফায়ার করা
                     setTimeout(function () {
-                        if (isVisible(passInput, win)) {
+                        var bodyTxt = (doc.body && doc.body.innerText ? doc.body.innerText : '').toLowerCase();
+                        var hasErr = /(incorrect|invalid password|wrong password|login failed|unauthorized|attempts left)/.test(bodyTxt);
+                        if (!hasErr && isVisible(passInput, win)) {
                             passInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
                             passInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
                             var f = passInput.closest('form');
@@ -150,8 +159,8 @@ const genericWebAdapter = {
                                 try { f.requestSubmit ? f.requestSubmit() : f.submit(); } catch (e) {}
                             }
                         }
-                    }, 700);
-                }, 350);
+                    }, 1200);
+                }, 450);
                 return;
             }
 
@@ -176,7 +185,7 @@ const genericWebAdapter = {
                 title: document.title || ''
             });
         }
-    }, 350);
+    }, 400);
 })();
 true;`;
     },
@@ -205,6 +214,7 @@ export function buildAuthWatcherScript() {
 (function () {
     if (window.__ispAuthWatcherInstalled) return;
     window.__ispAuthWatcherInstalled = true;
+    var lastSnapSig = '';
 
     function collectDocs() {
         var docs = [document];
@@ -224,6 +234,27 @@ export function buildAuthWatcherScript() {
         return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
     }
 
+    function detectBand(text) {
+        var t = (text || '').toLowerCase();
+        if (/(5\\s*ghz|5g\\b|wireless\\s*5g|wifi\\s*5g)/.test(t)) return '5 GHz';
+        if (/(2\\.4\\s*ghz|2\\.4g\\b|wireless\\s*2\\.4g|wifi\\s*2\\.4g)/.test(t)) return '2.4 GHz';
+        if (/(6\\s*ghz|6g\\b)/.test(t)) return '6 GHz';
+        if (/(wired|ethernet|lan\\s*port|cable)/.test(t)) return 'Wired';
+        return 'Unknown';
+    }
+
+    function findRowBand(el, rowText) {
+        var direct = detectBand(rowText);
+        if (direct !== 'Unknown') return direct;
+        var cur = el.closest('table, section, .panel, .card, .clients-container');
+        if (cur) {
+            var heading = cur.previousElementSibling ? (cur.previousElementSibling.innerText || '') : '';
+            var fromHeading = detectBand(heading);
+            if (fromHeading !== 'Unknown') return fromHeading;
+        }
+        return 'Unknown';
+    }
+
     function extractSnapshot(docs) {
         var ipRe = /\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b/g;
         var macRe = /\\b(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\\b/;
@@ -235,7 +266,8 @@ export function buildAuthWatcherScript() {
             var doc = docs[d];
             var rows = doc.querySelectorAll('tr, .client-item, .device-item');
             for (var r = 0; r < rows.length; r++) {
-                var rowText = (rows[r].innerText || '').replace(/\\s+/g, ' ').trim();
+                var rowEl = rows[r];
+                var rowText = (rowEl.innerText || '').replace(/\\s+/g, ' ').trim();
                 if (!rowText || rowText.length > 260) continue;
                 var macMatch = rowText.match(macRe);
                 var ipMatches = rowText.match(ipRe) || [];
@@ -250,6 +282,7 @@ export function buildAuthWatcherScript() {
                         clients.push({
                             ip: clientIp,
                             mac: macMatch[0].toUpperCase(),
+                            band: findRowBand(rowEl, rowText),
                             summary: rowText.slice(0, 90)
                         });
                     }
@@ -295,6 +328,17 @@ export function buildAuthWatcherScript() {
             }
         }
 
+        var snapshotToSend = null;
+        if (hasDashboardNav) {
+            var snap = extractSnapshot(docs);
+            var sig = JSON.stringify({ u: snap.url, t: snap.title, c: snap.clients });
+            if (sig !== lastSnapSig || window.__ispForceSnapshot) {
+                lastSnapSig = sig;
+                window.__ispForceSnapshot = false;
+                snapshotToSend = snap;
+            }
+        }
+
         window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
             type: 'AUTH_STATE',
             url: location.href,
@@ -304,12 +348,12 @@ export function buildAuthWatcherScript() {
             singleSessionError: singleSessionError,
             errorDetected: errorDetected,
             textLength: combinedLen,
-            snapshot: hasDashboardNav ? extractSnapshot(docs) : null
+            snapshot: snapshotToSend
         }));
     }
 
-    setTimeout(sendState, 600);
-    setInterval(sendState, 1800);
+    setTimeout(sendState, 700);
+    setInterval(sendState, 3500);
 })();
 true;`;
 }
@@ -391,6 +435,7 @@ export function buildPanelActionScript(action) {
         }
     }
 
+    window.__ispForceSnapshot = true;
     window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
         type: 'ACTION_RESULT',
         action: ${JSON.stringify(action)},

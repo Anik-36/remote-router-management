@@ -21,13 +21,20 @@ detect_adb_serial() {
 sync_android_env() {
   local env_file="$APP_DIR/.env"
   local speed_url=""
+  local api_override=""
+  local socket_override=""
   if [ -f "$env_file" ]; then
     speed_url="$(grep -E '^EXPO_PUBLIC_SPEEDTEST_URL=' "$env_file" | head -n1 | cut -d= -f2- || true)"
+    api_override="$(grep -E '^EXPO_PUBLIC_API_URL=https://' "$env_file" | head -n1 | cut -d= -f2- || true)"
+    socket_override="$(grep -E '^EXPO_PUBLIC_SOCKET_URL=https://' "$env_file" | head -n1 | cut -d= -f2- || true)"
   fi
 
+  local target_api="${api_override:-http://${HOST_IP}:${SERVER_PORT}}"
+  local target_socket="${socket_override:-http://${HOST_IP}:${SERVER_PORT}}"
+
   cat > "$env_file" <<EOF
-EXPO_PUBLIC_API_URL=http://${HOST_IP}:${SERVER_PORT}
-EXPO_PUBLIC_SOCKET_URL=http://${HOST_IP}:${SERVER_PORT}
+EXPO_PUBLIC_API_URL=${target_api}
+EXPO_PUBLIC_SOCKET_URL=${target_socket}
 EXPO_PUBLIC_DEBUG_MODE=true
 EOF
 
@@ -35,7 +42,7 @@ EOF
     echo "EXPO_PUBLIC_SPEEDTEST_URL=${speed_url}" >> "$env_file"
   fi
 
-  echo "[OK] Synced $env_file -> http://${HOST_IP}:${SERVER_PORT}"
+  echo "[OK] Synced $env_file -> ${target_api}"
 }
 
 ensure_sdk() {
@@ -57,7 +64,7 @@ cmd="${1:-help}"
 case "$cmd" in
   ip)
     echo "Detected LAN IP: $HOST_IP"
-    echo "Android .env URL: http://${HOST_IP}:${SERVER_PORT}"
+    echo "Android .env LAN URL: http://${HOST_IP}:${SERVER_PORT}"
     ;;
 
   server)
@@ -126,16 +133,34 @@ case "$cmd" in
     npx expo run:android -d
     ;;
 
+  apk)
+    sync_android_env
+    ensure_sdk
+    echo "==> Building Standalone Release APK (opens offline without Metro)..."
+    cd "$APP_DIR/android"
+    ./gradlew assembleRelease -x lint -x test
+    APK_PATH="$APP_DIR/android/app/build/outputs/apk/release/app-release.apk"
+    echo "[OK] APK ready: $APK_PATH"
+    serial="$(detect_adb_serial || true)"
+    if [ -n "$serial" ] && [ -f "$APK_PATH" ]; then
+      echo "==> Installing APK to $serial..."
+      adb -s "$serial" install -r "$APK_PATH"
+      echo "[OK] Installed standalone APK on $serial (no Metro needed)"
+    else
+      echo "[WARN] Connect phone via USB and run: adb install -r \"$APK_PATH\""
+    fi
+    ;;
+
   tunnel-info)
     cat <<EOF
-অন্য Wi-Fi বা SIM Data থেকে কাস্টমারকে সার্ভিস দিতে চাইলে লোকাল IP-র বদলে পাবলিক HTTPS URL লাগবে:
-1. Cloudflare Tunnel (ফ্রি, টেস্টিংয়ের জন্য):
+Wi-Fi-তে ইন্টারনেট না থাকা অবস্থায় SIM Data দিয়ে কাস্টমারকে সার্ভিস দিতে চাইলে:
+1. Cloudflare Tunnel (টেস্টিংয়ের জন্য):
    cloudflared tunnel --url http://127.0.0.1:${SERVER_PORT}
-2. প্রাপ্ত https://xxxx.trycloudflare.com URL-টি বসাও:
-   - client/android-app/.env -> EXPO_PUBLIC_API_URL ও EXPO_PUBLIC_SOCKET_URL
-   - client/web-dashboard/.env -> API/Socket URL
-   - server/.env -> CLIENT_URL (Web Dashboard-এর অরিজিনসহ)
-3. প্রোডাকশনে ব্যাকএন্ডটি ISP-র নিজস্ব পাবলিক/BDIX সার্ভারে HTTPS/WSS দিয়ে হোস্ট করো।
+2. প্রাপ্ত https://xxxx.trycloudflare.com URL-টি client/android-app/.env-এ বসাও:
+   EXPO_PUBLIC_API_URL=https://xxxx.trycloudflare.com
+   EXPO_PUBLIC_SOCKET_URL=https://xxxx.trycloudflare.com
+   (একবার ./run-project.sh apk চালালে URL-টি অফলাইন APK-তে সেভ হয়ে যাবে।)
+3. একই URL client/web-dashboard/.env এবং server/.env (CLIENT_URL)-এ বসাও।
 EOF
     ;;
 
@@ -148,9 +173,10 @@ Usage: ./run-project.sh <command>
   web         -> Web Dashboard চালু করবে (PORT=${WEB_PORT})
   smoke       -> Backend Health + Socket Smoke Test চালাবে
   adb         -> কানেক্টেড Android ফোন চেক করে tcp:8081 রিভার্স করবে
-  dev/android -> android-app/.env-এ বর্তমান IP বসিয়ে Dev Client Metro চালু করবে
-  build       -> Android SDK যাচাই করে ফোনে Native Dev Build ইনস্টল করবে
-  tunnel-info -> অন্য Wi-Fi থেকে কানেক্ট করার নির্দেশনা দেখাবে
+  dev/android -> Dev Client Metro চালু করবে (HTTPS override থাকলে তা বজায় রাখবে)
+  build       -> ফোনে Native Debug Dev Build ইনস্টল করবে
+  apk         -> Metro ছাড়াই অফলাইনে চলে এমন Standalone Release APK তৈরি ও ইনস্টল করবে
+  tunnel-info -> SIM Data থেকে সার্ভারে যুক্ত হওয়ার নির্দেশনা দেখাবে
 EOF
     ;;
 esac

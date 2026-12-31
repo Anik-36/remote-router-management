@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Moon, Sun, Play, PlugZap, LogOut, Router, Eye, EyeOff, RefreshCw } from 'lucide-react';
+import { Moon, Sun, Play, PlugZap, LogOut, Router, Eye, EyeOff, RefreshCw, ExternalLink } from 'lucide-react';
 import { useTheme } from './context/ThemeContext.jsx';
 import { useSession } from './context/SessionContext.jsx';
 import { DIAGNOSTIC_COMMANDS } from './config/events.js';
@@ -111,6 +111,9 @@ export default function App() {
   const speedTest = results.RUN_SPEED_TEST;
   const deviceScan = results.SCAN_DEVICES;
 
+  const routerDevice = deviceScan?.devices?.find((d) => d.role === 'ROUTER' || d.ip === deviceScan?.gatewayIp);
+  const clientDevices = deviceScan?.devices?.filter((d) => d.role !== 'ROUTER' && d.ip !== deviceScan?.gatewayIp) || [];
+
   const handleJoin = async (e) => {
     e.preventDefault();
     setJoinError('');
@@ -118,6 +121,10 @@ export default function App() {
     if (!res?.ok) {
       setJoinError(res?.error || 'Could not join session');
     }
+  };
+
+  const handleOpenLoginPage = () => {
+    runCommand('router_open_login', { gatewayIp: loginForm.gatewayIp });
   };
 
   const handleRouterLogin = (e) => {
@@ -184,12 +191,17 @@ export default function App() {
         <h2>Live Telemetry Summary</h2>
         <div className="grid-2" style={{ marginBottom: 0 }}>
           <div className="log-box">
-            <strong>Network & Dual-Net</strong>
+            <strong>Network & Phone Wi-Fi Band</strong>
             <div>
               {netInfo
-                ? `Wi-Fi: ${netInfo.wifiReady ? netInfo.wifiLocalIp || 'ON' : 'OFF'} | Data Setting: ${netInfo.mobileDataEnabled ? 'ON' : 'OFF'} | Cellular: ${netInfo.cellularReady ? 'READY' : 'INACTIVE'}`
+                ? `Wi-Fi: ${netInfo.wifiReady ? netInfo.wifiLocalIp || 'ON' : 'OFF'} (${netInfo.wifiHasInternet ? 'Internet' : 'No Internet'}) | Band: ${netInfo.wifiBand || 'Unknown'}${netInfo.wifiLinkSpeedMbps ? ` (${netInfo.wifiLinkSpeedMbps} Mbps link)` : ''}`
                 : 'Not run yet'}
             </div>
+            {netInfo && (
+              <small style={{ color: 'var(--text-secondary)' }}>
+                Data Setting: {netInfo.mobileDataEnabled ? 'ON' : 'OFF'} | Cellular: {netInfo.cellularReady ? 'READY' : 'INACTIVE'}
+              </small>
+            )}
           </div>
           <div className="log-box">
             <strong>Router Ping (ICMP LAN)</strong>
@@ -273,9 +285,14 @@ export default function App() {
                 onChange={(e) => setLoginForm({ ...loginForm, password: e.target.value })}
               />
             </div>
-            <button type="submit" className="btn" disabled={!session}>
-              <Router size={15} /> Auto Login & Sync Data
-            </button>
+            <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+              <button type="button" className="btn btn-secondary" disabled={!session} onClick={handleOpenLoginPage}>
+                <ExternalLink size={15} /> Open Login Page
+              </button>
+              <button type="submit" className="btn" disabled={!session}>
+                <Router size={15} /> Auto Login & Sync Data
+              </button>
+            </div>
           </form>
 
           {routerLoginState && (
@@ -316,7 +333,7 @@ export default function App() {
               <div>Title: {routerSnapshot.title || '-'}</div>
               <div>URL: {routerSnapshot.url || '-'}</div>
               <div>
-                Extracted DHCP Clients: {routerSnapshot.clients?.length || 0}
+                Extracted Clients: {routerSnapshot.clients?.length || 0}
               </div>
               {routerSnapshot.clients?.length > 0 && (
                 <pre>{JSON.stringify(routerSnapshot.clients, null, 2)}</pre>
@@ -379,8 +396,14 @@ export default function App() {
         </div>
         {deviceScan?.devices && (
           <div className="log-box" style={{ marginBottom: 12 }}>
-            <strong>LAN Sweep Hosts ({deviceScan.devices.length})</strong>
-            <div>{deviceScan.devices.map((d) => `${d.ip} [${d.method}]`).join(' | ') || 'None'}</div>
+            <div>
+              <strong>Router (Gateway):</strong>{' '}
+              {routerDevice ? `${routerDevice.ip} [${routerDevice.method}]` : deviceScan.gatewayIp}
+            </div>
+            <div style={{ marginTop: 4 }}>
+              <strong>Connected Client Hosts ({clientDevices.length}):</strong>{' '}
+              {clientDevices.map((d) => `${d.ip} [${d.role || d.method}]`).join(' | ') || 'None'}
+            </div>
           </div>
         )}
         {Object.keys(results).length > 0 && (

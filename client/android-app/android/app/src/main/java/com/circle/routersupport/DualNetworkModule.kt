@@ -6,6 +6,9 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiInfo
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.provider.Settings
 import android.telephony.TelephonyManager
 import com.facebook.react.bridge.Arguments
@@ -13,9 +16,13 @@ import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.modules.core.DeviceEventManagerModule
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.io.OutputStreamWriter
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
@@ -40,23 +47,54 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
         val ip: String,
         val mac: String,
         val method: String,
+        val role: String,
         val rttMs: Double
     )
 
     private val cm = reactContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val tm = reactContext.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+    private val wifiMgr = reactContext.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
     private val ioPool = Executors.newCachedThreadPool()
+    private val cellSendPool = Executors.newSingleThreadExecutor()
 
     @Volatile
     private var cellularNetwork: Network? = null
     private var cellularCallback: ConnectivityManager.NetworkCallback? = null
 
+    private val cellSocketRunning = AtomicBoolean(false)
+    private val cellSidRef = AtomicReference<String?>(null)
+    private val cellBaseUrlRef = AtomicReference<String?>(null)
+    private val activePollConnRef = AtomicReference<HttpURLConnection?>(null)
+
     override fun getName(): String = "DualNetworkModule"
 
+    @ReactMethod
+    fun addListener(eventName: String) {
+        // Required for React Native NativeEventEmitter
+    }
+
+    @ReactMethod
+    fun removeListeners(count: Int) {
+        // Required for React Native NativeEventEmitter
+    }
+
     override fun invalidate() {
+        stopCellularSocketInternal()
         releaseCellularInternal()
         ioPool.shutdownNow()
+        cellSendPool.shutdownNow()
         super.invalidate()
+    }
+
+    private fun emitSocketEvent(map: com.facebook.react.bridge.WritableMap) {
+        try {
+            if (reactContext.hasActiveReactInstance()) {
+                reactContext
+                    .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                    .emit("DualNetSocketEvent", map)
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun releaseCellularInternal() {
@@ -81,14 +119,48 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
         }
     }
 
+    private fun ensureCellularNetwork(waitMs: Long = 3500): Network? {
+        val existing = findNetworkByTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        if (existing != null) {
+            cellularNetwork = existing
+            return existing
+        }
+
+        releaseCellularInternal()
+        val readyLatch = CountDownLatch(1)
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                cellularNetwork = network
+                readyLatch.countDown()
+            }
+
+            override fun onLost(network: Network) {
+                if (cellularNetwork == network) {
+                    cellularNetwork = null
+                }
+            }
+        }
+
+        return try {
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cellularCallback = callback
+            cm.requestNetwork(req, callback)
+            readyLatch.await(waitMs, TimeUnit.MILLISECONDS)
+            findNetworkByTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun isMobileDataSettingOn(): Boolean {
         val resolver = reactContext.contentResolver
         val keys = listOf("mobile_data", "mobile_data0", "mobile_data1", "mobile_data2")
         for (k in keys) {
             try {
-                if (Settings.Global.getInt(resolver, k, 0) == 1) {
-                    return true
-                }
+                if (Settings.Global.getInt(resolver, k, 0) == 1) return true
             } catch (_: Exception) {
             }
         }
@@ -123,10 +195,33 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
             ?.hostAddress
     }
 
+    private fun extractWifiBandInfo(wifiCaps: NetworkCapabilities?): Triple<Int, String, Int> {
+        return try {
+            val info: WifiInfo? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                (wifiCaps?.transportInfo as? WifiInfo) ?: @Suppress("DEPRECATION") wifiMgr?.connectionInfo
+            } else {
+                @Suppress("DEPRECATION") wifiMgr?.connectionInfo
+            }
+            val freq = info?.frequency ?: -1
+            val linkSpeed = info?.linkSpeed ?: -1
+            val band = when (freq) {
+                in 2400..2500 -> "2.4 GHz"
+                in 5000..5900 -> "5 GHz"
+                in 5925..7125 -> "6 GHz"
+                else -> "Unknown"
+            }
+            Triple(freq, band, linkSpeed)
+        } catch (_: Exception) {
+            Triple(-1, "Unknown", -1)
+        }
+    }
+
     private fun isPrivateLanHost(urlStr: String): Boolean {
         return try {
             val host = URL(urlStr).host
-            host.startsWith("192.168.") ||
+            host == "localhost" ||
+                host.startsWith("127.") ||
+                host.startsWith("192.168.") ||
                 host.startsWith("10.") ||
                 Regex("^172\\.(1[6-9]|2[0-9]|3[0-1])\\.").containsMatchIn(host)
         } catch (_: Exception) {
@@ -134,68 +229,256 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
         }
     }
 
-    @ReactMethod
-    fun requestCellularNetwork(promise: Promise) {
-        ioPool.execute {
+    private fun postCellularPacketSync(cellNet: Network, baseUrl: String, sid: String, body: String): Boolean {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("$baseUrl/socket.io/?EIO=4&transport=polling&sid=$sid")
+            conn = cellNet.openConnection(url) as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 8000
+            conn.readTimeout = 12000
+            conn.doOutput = true
+            conn.useCaches = false
+            conn.setRequestProperty("Content-Type", "text/plain;charset=UTF-8")
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                writer.write(body)
+                writer.flush()
+            }
+            val code = conn.responseCode
             try {
-                if (cellularNetwork != null) {
-                    val caps = cellularNetwork?.let { cm.getNetworkCapabilities(it) }
+                conn.inputStream.use { it.readBytes() }
+            } catch (_: Exception) {
+                try {
+                    conn.errorStream?.use { it.readBytes() }
+                } catch (_: Exception) {
+                }
+            }
+            code in 200..299
+        } catch (_: Exception) {
+            false
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun stopCellularSocketInternal() {
+        cellSocketRunning.set(false)
+        cellSidRef.set(null)
+        cellBaseUrlRef.set(null)
+        try {
+            activePollConnRef.getAndSet(null)?.disconnect()
+        } catch (_: Exception) {
+        }
+    }
+
+    @ReactMethod
+    fun startCellularSocket(serverUrl: String, promise: Promise) {
+        val cleanBase = serverUrl.trim().trimEnd('/')
+        if (isPrivateLanHost(cleanBase)) {
+            promise.resolve(Arguments.createMap().apply {
+                putBoolean("ok", false)
+                putString("error", "PRIVATE_URL_UNREACHABLE_VIA_CELLULAR")
+            })
+            return
+        }
+
+        stopCellularSocketInternal()
+
+        ioPool.execute {
+            val cellNet = ensureCellularNetwork(4000)
+            if (cellNet == null) {
+                promise.resolve(Arguments.createMap().apply {
+                    putBoolean("ok", false)
+                    putString("error", "CELLULAR_NETWORK_NOT_READY")
+                })
+                return@execute
+            }
+
+            var handshakeConn: HttpURLConnection? = null
+            try {
+                val url = URL("$cleanBase/socket.io/?EIO=4&transport=polling&t=${System.currentTimeMillis()}")
+                handshakeConn = cellNet.openConnection(url) as HttpURLConnection
+                handshakeConn.requestMethod = "GET"
+                handshakeConn.connectTimeout = 8000
+                handshakeConn.readTimeout = 10000
+                handshakeConn.useCaches = false
+
+                val code = handshakeConn.responseCode
+                if (code !in 200..299) {
                     promise.resolve(Arguments.createMap().apply {
-                        putBoolean("ok", true)
-                        putBoolean("cellularReady", caps != null)
-                        putBoolean("mobileDataEnabled", isMobileDataSettingOn())
+                        putBoolean("ok", false)
+                        putString("error", "HANDSHAKE_HTTP_$code")
                     })
                     return@execute
                 }
 
-                releaseCellularInternal()
+                val body = handshakeConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val firstPacket = body.split('\u001e').firstOrNull { it.startsWith("0") }
+                    ?: throw IllegalStateException("INVALID_EIO_HANDSHAKE")
+                val sid = JSONObject(firstPacket.substring(1)).getString("sid")
 
-                val readyLatch = CountDownLatch(1)
-                val callback = object : ConnectivityManager.NetworkCallback() {
-                    override fun onAvailable(network: Network) {
-                        cellularNetwork = network
-                        readyLatch.countDown()
-                    }
-
-                    override fun onLost(network: Network) {
-                        if (cellularNetwork == network) {
-                            cellularNetwork = null
-                        }
-                    }
+                val connectedNs = postCellularPacketSync(cellNet, cleanBase, sid, "40")
+                if (!connectedNs) {
+                    promise.resolve(Arguments.createMap().apply {
+                        putBoolean("ok", false)
+                        putString("error", "NAMESPACE_CONNECT_FAILED")
+                    })
+                    return@execute
                 }
 
-                val req = NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .build()
-
-                cellularCallback = callback
-                cm.requestNetwork(req, callback)
-                readyLatch.await(3500, TimeUnit.MILLISECONDS)
-
-                val activeNet = findNetworkByTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-                val iface = activeNet?.let { cm.getLinkProperties(it)?.interfaceName }
+                cellSidRef.set(sid)
+                cellBaseUrlRef.set(cleanBase)
+                cellSocketRunning.set(true)
 
                 promise.resolve(Arguments.createMap().apply {
                     putBoolean("ok", true)
-                    putBoolean("cellularReady", activeNet != null)
-                    putBoolean("mobileDataEnabled", isMobileDataSettingOn())
-                    putBoolean("simReady", isSimReady())
-                    putString("cellularInterface", iface)
+                    putString("sid", sid)
+                    putString("transport", "CELLULAR_EIO_POLLING")
                 })
+
+                while (cellSocketRunning.get()) {
+                    var pollConn: HttpURLConnection? = null
+                    try {
+                        val pollUrl = URL("$cleanBase/socket.io/?EIO=4&transport=polling&sid=$sid&t=${System.currentTimeMillis()}")
+                        pollConn = cellNet.openConnection(pollUrl) as HttpURLConnection
+                        pollConn.requestMethod = "GET"
+                        pollConn.connectTimeout = 8000
+                        pollConn.readTimeout = 35000
+                        pollConn.useCaches = false
+                        activePollConnRef.set(pollConn)
+
+                        val pCode = pollConn.responseCode
+                        if (pCode !in 200..299) {
+                            throw IllegalStateException("POLL_HTTP_$pCode")
+                        }
+
+                        val raw = pollConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                        val packets = raw.split('\u001e')
+                        for (pkt in packets) {
+                            if (pkt.isEmpty()) continue
+                            when {
+                                pkt == "2" -> {
+                                    cellSendPool.execute {
+                                        if (cellSocketRunning.get()) {
+                                            postCellularPacketSync(cellNet, cleanBase, sid, "3")
+                                        }
+                                    }
+                                }
+                                pkt.startsWith("40") -> {
+                                    emitSocketEvent(Arguments.createMap().apply {
+                                        putString("type", "open")
+                                        putString("sid", sid)
+                                    })
+                                }
+                                pkt.startsWith("41") -> {
+                                    stopCellularSocketInternal()
+                                    emitSocketEvent(Arguments.createMap().apply {
+                                        putString("type", "close")
+                                        putString("reason", "server_disconnect")
+                                    })
+                                }
+                                pkt.startsWith("42") -> {
+                                    val arr = JSONArray(pkt.substring(2))
+                                    val evtName = arr.optString(0, "")
+                                    val payloadStr = if (arr.length() > 1) arr.opt(1)?.toString() ?: "null" else "null"
+                                    emitSocketEvent(Arguments.createMap().apply {
+                                        putString("type", "event")
+                                        putString("event", evtName)
+                                        putString("payload", payloadStr)
+                                    })
+                                }
+                                pkt.startsWith("43") -> {
+                                    val idx = pkt.indexOf('[')
+                                    if (idx > 2) {
+                                        val ackId = pkt.substring(2, idx).toIntOrNull() ?: -1
+                                        val arr = JSONArray(pkt.substring(idx))
+                                        val dataStr = if (arr.length() > 0) arr.opt(0)?.toString() ?: "null" else "null"
+                                        emitSocketEvent(Arguments.createMap().apply {
+                                            putString("type", "ack")
+                                            putInt("ackId", ackId)
+                                            putString("payload", dataStr)
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        if (cellSocketRunning.get()) {
+                            stopCellularSocketInternal()
+                            emitSocketEvent(Arguments.createMap().apply {
+                                putString("type", "error")
+                                putString("message", e.message ?: "CELLULAR_POLL_ERROR")
+                            })
+                            emitSocketEvent(Arguments.createMap().apply {
+                                putString("type", "close")
+                                putString("reason", e.message ?: "poll_error")
+                            })
+                        }
+                        break
+                    } finally {
+                        try {
+                            pollConn?.disconnect()
+                        } catch (_: Exception) {
+                        }
+                        activePollConnRef.compareAndSet(pollConn, null)
+                    }
+                }
             } catch (e: Exception) {
                 promise.resolve(Arguments.createMap().apply {
                     putBoolean("ok", false)
-                    putBoolean("cellularReady", false)
-                    putBoolean("mobileDataEnabled", isMobileDataSettingOn())
-                    putString("error", e.message ?: "CELLULAR_REQUEST_FAILED")
+                    putString("error", e.message ?: "CELLULAR_SOCKET_START_FAILED")
                 })
+            } finally {
+                try {
+                    handshakeConn?.disconnect()
+                } catch (_: Exception) {
+                }
             }
         }
     }
 
     @ReactMethod
+    fun sendCellularPacket(packet: String, promise: Promise) {
+        val sid = cellSidRef.get()
+        val baseUrl = cellBaseUrlRef.get()
+        val cellNet = findNetworkByTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        if (!cellSocketRunning.get() || sid == null || baseUrl == null || cellNet == null) {
+            promise.resolve(false)
+            return
+        }
+        cellSendPool.execute {
+            val ok = postCellularPacketSync(cellNet, baseUrl, sid, packet)
+            promise.resolve(ok)
+        }
+    }
+
+    @ReactMethod
+    fun stopCellularSocket(promise: Promise) {
+        stopCellularSocketInternal()
+        promise.resolve(true)
+    }
+
+    @ReactMethod
+    fun requestCellularNetwork(promise: Promise) {
+        ioPool.execute {
+            val activeNet = ensureCellularNetwork(3500)
+            val iface = activeNet?.let { cm.getLinkProperties(it)?.interfaceName }
+            promise.resolve(Arguments.createMap().apply {
+                putBoolean("ok", true)
+                putBoolean("cellularReady", activeNet != null)
+                putBoolean("mobileDataEnabled", isMobileDataSettingOn())
+                putBoolean("simReady", isSimReady())
+                putString("cellularInterface", iface)
+            })
+        }
+    }
+
+    @ReactMethod
     fun releaseCellularNetwork(promise: Promise) {
+        stopCellularSocketInternal()
         releaseCellularInternal()
         promise.resolve(Arguments.createMap().apply { putBoolean("ok", true) })
     }
@@ -207,7 +490,10 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
                 val cellNet = findNetworkByTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
                 val cellProps = cellNet?.let { cm.getLinkProperties(it) }
                 val wifiNet = findNetworkByTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                val wifiCaps = wifiNet?.let { cm.getNetworkCapabilities(it) }
                 val wifiProps = wifiNet?.let { cm.getLinkProperties(it) }
+                val wifiHasInternet = wifiCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                val (freqMhz, wifiBand, linkSpeedMbps) = extractWifiBandInfo(wifiCaps)
 
                 promise.resolve(Arguments.createMap().apply {
                     putBoolean("ok", true)
@@ -216,9 +502,13 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
                     putBoolean("cellularReady", cellNet != null)
                     putString("cellularInterface", cellProps?.interfaceName)
                     putBoolean("wifiReady", wifiNet != null)
+                    putBoolean("wifiHasInternet", wifiHasInternet)
                     putString("gatewayIp", extractGatewayIp(wifiProps) ?: "192.168.0.1")
                     putString("wifiLocalIp", extractWifiIpv4(wifiProps))
                     putString("wifiInterface", wifiProps?.interfaceName)
+                    putString("wifiBand", wifiBand)
+                    if (freqMhz > 0) putInt("wifiFrequencyMhz", freqMhz)
+                    if (linkSpeedMbps > 0) putInt("wifiLinkSpeedMbps", linkSpeedMbps)
                     putString("mode", "NATIVE_ANDROID")
                 })
             } catch (e: Exception) {
@@ -359,14 +649,19 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
             val wifiNet = findNetworkByTransport(NetworkCapabilities.TRANSPORT_WIFI)
             val useWifiNet = wifiNet != null && isPrivateLanHost(cleanBase)
 
-            val streams = 6
-            val bytesPerStream = 25_000_000
+            val dlStreams = 6
+            val bytesPerStream = 40_000_000
             val totalDownloaded = AtomicLong(0)
-            val activeStreams = AtomicInteger(0)
-            val stopFlag = AtomicBoolean(false)
+            val activeDlStreams = AtomicInteger(0)
+            val dlStopFlag = AtomicBoolean(false)
             val dlErrorRef = AtomicReference<String?>(null)
-            val dlPool = Executors.newFixedThreadPool(streams)
-            val ulPool = Executors.newFixedThreadPool(2)
+            val dlPool = Executors.newFixedThreadPool(dlStreams)
+
+            val ulStreams = 2
+            val ulStopFlag = AtomicBoolean(false)
+            val ulBytesWritten = AtomicLong(0)
+            val ulErrorRef = AtomicReference<String?>(null)
+            val ulPool = Executors.newFixedThreadPool(ulStreams)
 
             try {
                 // Step 1: Server HTTP Latency check
@@ -395,10 +690,10 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
                 }
 
                 // Step 2: Time-boxed multi-stream download (1s warmup + 6s active measurement)
-                val allDoneLatch = CountDownLatch(streams)
-                val overallStartNs = System.nanoTime()
+                val dlLatch = CountDownLatch(dlStreams)
+                val dlStartNs = System.nanoTime()
 
-                for (idx in 0 until streams) {
+                for (idx in 0 until dlStreams) {
                     dlPool.execute {
                         var conn: HttpURLConnection? = null
                         try {
@@ -409,22 +704,22 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
                             }
                             val url = URL(dlUrlStr)
                             conn = (if (useWifiNet) wifiNet!!.openConnection(url) else url.openConnection()) as HttpURLConnection
-                            conn.connectTimeout = 6000
-                            conn.readTimeout = 10000
+                            conn.connectTimeout = 5000
+                            conn.readTimeout = 6000
                             conn.requestMethod = "GET"
                             conn.useCaches = false
-                            activeStreams.incrementAndGet()
+                            activeDlStreams.incrementAndGet()
 
                             val buf = ByteArray(65536)
                             conn.inputStream.use { input ->
-                                while (!stopFlag.get()) {
+                                while (!dlStopFlag.get()) {
                                     val read = input.read(buf)
                                     if (read == -1) break
                                     totalDownloaded.addAndGet(read.toLong())
                                 }
                             }
                         } catch (e: Exception) {
-                            if (!stopFlag.get()) {
+                            if (!dlStopFlag.get()) {
                                 dlErrorRef.compareAndSet(null, e.message ?: "DL_STREAM_ERROR")
                             }
                         } finally {
@@ -432,38 +727,34 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
                                 conn?.disconnect()
                             } catch (_: Exception) {
                             }
-                            allDoneLatch.countDown()
+                            dlLatch.countDown()
                         }
                     }
                 }
 
-                allDoneLatch.await(1000, TimeUnit.MILLISECONDS)
+                dlLatch.await(1000, TimeUnit.MILLISECONDS)
                 val measureStartBytes = totalDownloaded.get()
                 val measureStartNs = System.nanoTime()
 
-                allDoneLatch.await(6000, TimeUnit.MILLISECONDS)
+                dlLatch.await(6000, TimeUnit.MILLISECONDS)
                 val measureEndBytes = totalDownloaded.get()
                 val measureEndNs = System.nanoTime()
-                stopFlag.set(true)
+                dlStopFlag.set(true)
 
                 val overallBytes = totalDownloaded.get()
                 val steadyBytes = measureEndBytes - measureStartBytes
                 val steadySec = ((measureEndNs - measureStartNs) / 1e9).coerceAtLeast(0.05)
-                val overallSec = ((measureEndNs - overallStartNs) / 1e9).coerceAtLeast(0.05)
-
+                val overallSec = ((measureEndNs - dlStartNs) / 1e9).coerceAtLeast(0.05)
                 val dlMbps = if (steadyBytes > 0) {
                     (steadyBytes * 8.0) / (steadySec * 1_000_000.0)
                 } else {
                     (overallBytes * 8.0) / (overallSec * 1_000_000.0)
                 }
 
-                // Step 3: 2-stream upload test with explicit error reporting
-                val ulBytesTotal = AtomicLong(0)
-                val ulErrorRef = AtomicReference<String?>(null)
-                val ulTargetPerStream = 4_000_000
-                val ulStreams = 2
+                // Step 3: Time-boxed chunked upload (real bytes counted continuously for 6s)
                 val ulLatch = CountDownLatch(ulStreams)
                 val ulStartNs = System.nanoTime()
+                val ulDeadlineMs = System.currentTimeMillis() + 6000L
 
                 for (idx in 0 until ulStreams) {
                     ulPool.execute {
@@ -476,39 +767,33 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
                             }
                             val ulUrl = URL(ulUrlStr)
                             ulConn = (if (useWifiNet) wifiNet!!.openConnection(ulUrl) else ulUrl.openConnection()) as HttpURLConnection
-                            ulConn.connectTimeout = 8000
-                            ulConn.readTimeout = 20000
+                            ulConn.connectTimeout = 5000
+                            ulConn.readTimeout = 8000
                             ulConn.requestMethod = "POST"
                             ulConn.doOutput = true
                             ulConn.useCaches = false
                             ulConn.setRequestProperty("Content-Type", "application/octet-stream")
-                            ulConn.setFixedLengthStreamingMode(ulTargetPerStream)
+                            ulConn.setChunkedStreamingMode(32768)
 
-                            val ulChunk = ByteArray(65536) { 0x42 }
+                            val ulChunk = ByteArray(32768) { 0x42 }
+                            var streamSent = 0L
                             ulConn.outputStream.use { out ->
-                                var sent = 0
-                                while (sent < ulTargetPerStream) {
-                                    val n = minOf(ulChunk.size, ulTargetPerStream - sent)
-                                    out.write(ulChunk, 0, n)
-                                    sent += n
+                                while (!ulStopFlag.get() && System.currentTimeMillis() < ulDeadlineMs && streamSent < 12_000_000L) {
+                                    out.write(ulChunk)
+                                    streamSent += ulChunk.size
+                                    ulBytesWritten.addAndGet(ulChunk.size.toLong())
                                 }
                                 out.flush()
                             }
 
                             val code = ulConn.responseCode
                             if (code in 200..299) {
-                                ulBytesTotal.addAndGet(ulTargetPerStream.toLong())
                                 try {
                                     ulConn.inputStream.use { it.readBytes() }
                                 } catch (_: Exception) {
                                 }
                             } else {
-                                val errBody = try {
-                                    ulConn.errorStream?.bufferedReader()?.readText()?.take(120) ?: ""
-                                } catch (_: Exception) {
-                                    ""
-                                }
-                                ulErrorRef.compareAndSet(null, "HTTP $code $errBody".trim())
+                                ulErrorRef.compareAndSet(null, "HTTP $code")
                             }
                         } catch (e: Exception) {
                             ulErrorRef.compareAndSet(null, e.message ?: "UPLOAD_FAILED")
@@ -522,9 +807,10 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
                     }
                 }
 
-                ulLatch.await(16, TimeUnit.SECONDS)
+                ulLatch.await(8500, TimeUnit.MILLISECONDS)
+                ulStopFlag.set(true)
                 val ulSec = ((System.nanoTime() - ulStartNs) / 1e9).coerceAtLeast(0.05)
-                val ulBytes = ulBytesTotal.get()
+                val ulBytes = ulBytesWritten.get()
                 val ulMbps = if (ulBytes > 0) (ulBytes * 8.0) / (ulSec * 1_000_000.0) else 0.0
 
                 promise.resolve(Arguments.createMap().apply {
@@ -532,11 +818,11 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
                     putString("mode", if (isCloudflare) "NATIVE_MULTI_STREAM_CLOUDFLARE" else "NATIVE_MULTI_STREAM_LOCAL")
                     putString("serverUrl", cleanBase)
                     if (serverPingMs >= 0) putDouble("serverPingMs", serverPingMs)
-                    putInt("streamsStarted", activeStreams.get())
+                    putInt("streamsStarted", activeDlStreams.get())
                     putDouble("downloadedBytes", overallBytes.toDouble())
                     putDouble("approxDownloadMbps", Math.round(dlMbps * 100.0) / 100.0)
-                    putDouble("uploadMbps", Math.round(ulMbps * 100.0) / 100.0)
                     putDouble("uploadedBytes", ulBytes.toDouble())
+                    putDouble("uploadMbps", Math.round(ulMbps * 100.0) / 100.0)
                     putDouble("durationSec", Math.round(overallSec * 100.0) / 100.0)
                     val dlErr = dlErrorRef.get()
                     if (dlErr != null && overallBytes == 0L) putString("error", dlErr)
@@ -550,7 +836,8 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
                     putString("error", e.message ?: "SPEED_TEST_FAILED")
                 })
             } finally {
-                stopFlag.set(true)
+                dlStopFlag.set(true)
+                ulStopFlag.set(true)
                 dlPool.shutdownNow()
                 ulPool.shutdownNow()
             }
@@ -577,7 +864,14 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
                 val prefix = "${parts[0]}.${parts[1]}.${parts[2]}"
                 val foundMap = ConcurrentHashMap<String, ScannedDevice>()
 
-                // Step 1: /proc/net/arp fallback (works on Android <10 or rooted devices)
+                fun roleFor(ip: String): String {
+                    return when (ip) {
+                        gwIp -> "ROUTER"
+                        selfIp -> "SELF_PHONE"
+                        else -> "CLIENT"
+                    }
+                }
+
                 val arpMap = mutableMapOf<String, String>()
                 try {
                     val arpFile = File("/proc/net/arp")
@@ -592,7 +886,6 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
                 } catch (_: Exception) {
                 }
 
-                // Step 2: SSDP/UPnP multicast discovery (catches smart TVs, routers, Windows media hosts)
                 var ssdpSock: DatagramSocket? = null
                 try {
                     ssdpSock = DatagramSocket()
@@ -626,7 +919,7 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
                             if (ip.startsWith("$prefix.")) {
                                 foundMap.putIfAbsent(
                                     ip,
-                                    ScannedDevice(ip = ip, mac = arpMap[ip] ?: "", method = "SSDP", rttMs = 0.0)
+                                    ScannedDevice(ip = ip, mac = arpMap[ip] ?: "", method = "SSDP", role = roleFor(ip), rttMs = 0.0)
                                 )
                             }
                         } catch (_: Exception) {
@@ -641,7 +934,6 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
                     }
                 }
 
-                // Step 3: /24 ICMP + expanded TCP multi-port sweep
                 val ports = listOf(80, 443, 135, 445, 62078, 5353, 22, 8080, 8008, 53)
                 val latch = CountDownLatch(254)
 
@@ -654,6 +946,7 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
                                     ip = ip,
                                     mac = arpMap[ip] ?: "",
                                     method = "SELF_DEVICE",
+                                    role = "SELF_PHONE",
                                     rttMs = 0.0
                                 )
                                 return@execute
@@ -694,6 +987,7 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
                                         ip = ip,
                                         mac = arpMap[ip] ?: "",
                                         method = if (method.isNotEmpty()) method else "ARP",
+                                        role = roleFor(ip),
                                         rttMs = (System.currentTimeMillis() - t0).toDouble()
                                     )
                                 )
@@ -715,6 +1009,7 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
                         putString("ip", item.ip)
                         if (item.mac.isNotEmpty()) putString("mac", item.mac)
                         putString("method", item.method)
+                        putString("role", item.role)
                         putDouble("rttMs", item.rttMs)
                     })
                 }
@@ -724,7 +1019,7 @@ class DualNetworkModule(private val reactContext: ReactApplicationContext) :
                     putString("mode", "NATIVE_LAN_SWEEP_SSDP")
                     putString("gatewayIp", gwIp)
                     putArray("devices", found)
-                    putString("note", "Android 10+ hides ARP/MAC from apps. Login to Router for the authoritative DHCP Client List.")
+                    putString("note", "Other devices' 2.4G/5G band is only visible inside the logged-in Router panel.")
                 })
             } catch (e: Exception) {
                 promise.resolve(Arguments.createMap().apply {

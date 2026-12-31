@@ -57,10 +57,10 @@ export function AppNavigator() {
         refreshNetwork();
 
         supportSocketClient.connect({
-            onConnect: (isOnline) => {
+            onConnect: (isOnline, via = 'WIFI_DEFAULT') => {
                 setConnected(isOnline);
                 if (isOnline) setLastError('');
-                addLog(isOnline ? 'SOCKET_CONNECTED' : 'SOCKET_DISCONNECTED');
+                addLog(isOnline ? `SOCKET_CONNECTED_${via}` : `SOCKET_DISCONNECTED_${via}`);
             },
             onError: (msg) => {
                 setLastError(msg);
@@ -99,7 +99,18 @@ export function AppNavigator() {
                     wifiSsid: cfg.wifiSsid || '',
                 });
             },
-            onCommandRun: async ({ command }) => {
+            onCommandRun: async ({ command, params }) => {
+                if (command === 'router_open_login') {
+                    const gw = (params?.gatewayIp || gatewayIpRef.current || '192.168.0.1').trim();
+                    updateGatewayIp(gw);
+                    setPendingLogin(null);
+                    setRouterUrl(`http://${gw}/`);
+                    setRoute('RouterBridge');
+                    supportSocketClient.sendCommandResult('ROUTER_PAGE_OPENED', { ok: true, gatewayIp: gw });
+                    addLog('ROUTER_PAGE_OPENED', { gatewayIp: gw });
+                    return;
+                }
+
                 if (
                     command === 'router_refresh_snapshot' ||
                     command === 'router_nav_clients' ||
